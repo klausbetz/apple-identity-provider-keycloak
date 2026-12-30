@@ -5,6 +5,7 @@ import org.keycloak.models.IdentityProviderModel;
 
 public class AppleIdentityProviderConfig extends OIDCIdentityProviderConfig {
 
+    static final String NATIVE_CLIENT_ID = "nativeClientId";
     private static final String TEAM_ID = "teamId";
     private static final String KEY_ID = "keyId";
     private static final String TOKEN_EXCHANGE_ACCOUNT_LINKING_ENABLED = "tokenExchangeAccountLinkingEnabled";
@@ -17,6 +18,11 @@ public class AppleIdentityProviderConfig extends OIDCIdentityProviderConfig {
     }
 
     public AppleIdentityProviderConfig() {
+    }
+
+    String getNativeClientId() {
+        String value = getConfig().get(NATIVE_CLIENT_ID);
+        return value == null || value.isBlank() ? null : value.strip();
     }
 
     public String getTeamId() {
