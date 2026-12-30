@@ -2,6 +2,7 @@ package at.klausbetz.provider;
 
 import jakarta.ws.rs.FormParam;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
@@ -93,6 +94,37 @@ public class AppleIdentityProviderEndpoint {
             return e.getResponse();
         } catch (Exception e) {
             logger.error("Failed to complete apple identity provider oauth callback", e);
+        }
+        return errorIdentityProviderLogin(Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR);
+    }
+
+    @POST
+    @Path("native")
+    public Response nativeResponse(@FormParam(OAUTH2_PARAMETER_STATE) String state,
+                                   @FormParam(OAUTH2_PARAMETER_CODE) String authorizationCode) {
+        if (appleIdentityProvider.getConfig().getNativeClientId() == null
+                || state == null || state.isBlank() || authorizationCode == null || authorizationCode.isBlank()) {
+            return errorIdentityProviderLogin(Messages.INVALID_REQUEST, Response.Status.BAD_REQUEST);
+        }
+
+        AuthenticationSessionModel authSession = callback.getAndVerifyAuthenticationSession(state);
+        session.getContext().setAuthenticationSession(authSession);
+        String nonce = authSession.getAuthNote(AppleIdentityProvider.NATIVE_LOGIN_NONCE);
+        if (nonce == null) {
+            return errorIdentityProviderLogin(Messages.INVALID_REQUEST, Response.Status.BAD_REQUEST);
+        }
+        authSession.removeAuthNote(AppleIdentityProvider.NATIVE_LOGIN_NONCE);
+
+        try {
+            BrokeredIdentityContext identity = appleIdentityProvider.redeemNativeCode(authorizationCode, authSession, nonce);
+            if (identity != null) {
+                clearStaleFirstBrokerLoginContext(authSession, identity);
+                return callback.authenticated(identity);
+            }
+        } catch (WebApplicationException e) {
+            return e.getResponse();
+        } catch (Exception e) {
+            logger.warn("Native Apple browser login could not be completed");
         }
         return errorIdentityProviderLogin(Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR);
     }

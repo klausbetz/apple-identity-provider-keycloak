@@ -87,6 +87,10 @@ In case a user registers using a hidden email address from Apple (private relay)
 Please refer to the [wiki](https://github.com/klausbetz/apple-identity-provider-keycloak/wiki/Troubleshooting-the-configuration-from-Apple)
 to figure out what's wrong.
 
+## Native Apple sign-in in a browser login
+
+A hybrid iOS app can use the Apple system sheet and finish an existing Keycloak browser login. See [Native Apple sign-in in a Keycloak browser login](docs/native-browser-login.md).
+
 ## Token exchange
 
 :point_right: If you are unsure whether you need token-exchange or not, check out

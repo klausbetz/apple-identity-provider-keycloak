@@ -10,7 +10,10 @@ import org.keycloak.OAuthErrorException;
 import org.keycloak.broker.oidc.OIDCIdentityProvider;
 import org.keycloak.broker.oidc.OIDCIdentityProviderConfig;
 import org.keycloak.broker.oidc.mappers.AbstractJsonUserAttributeMapper;
+import org.keycloak.broker.provider.AuthenticationRequest;
 import org.keycloak.broker.provider.BrokeredIdentityContext;
+import org.keycloak.common.util.Base64Url;
+import org.keycloak.common.util.SecretGenerator;
 import org.keycloak.broker.provider.IdentityBrokerException;
 import org.keycloak.broker.provider.util.SimpleHttp;
 import org.keycloak.broker.social.SocialIdentityProvider;
@@ -32,6 +35,7 @@ import org.keycloak.services.Urls;
 import org.keycloak.sessions.AuthenticationSessionModel;
 import org.keycloak.vault.VaultStringSecret;
 
+import java.util.HashMap;
 import java.io.IOException;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
@@ -46,6 +50,8 @@ public class AppleIdentityProvider extends OIDCIdentityProvider implements Socia
     private static final String TOKEN_URL = "https://appleid.apple.com/auth/token";
     private static final String JWKS_URL = "https://appleid.apple.com/auth/keys";
     private static final String ISSUER = "https://appleid.apple.com";
+    private static final String NATIVE_LOGIN_VERIFIED = "APPLE_NATIVE_LOGIN_VERIFIED";
+    static final String NATIVE_LOGIN_NONCE = "APPLE_NATIVE_LOGIN_NONCE";
     static final String APPLE_AUTHZ_CODE = "apple-authz-code";
 
     public AppleIdentityProvider(KeycloakSession session, AppleIdentityProviderConfig config) {
@@ -58,6 +64,67 @@ public class AppleIdentityProvider extends OIDCIdentityProvider implements Socia
         config.setUseJwksUrl(true);
         config.setClientAuthMethod(OIDCLoginProtocol.CLIENT_SECRET_POST);
         config.setIssuer(ISSUER);
+    }
+
+    @Override
+    public Response performLogin(AuthenticationRequest request) {
+        AuthenticationSessionModel authSession = request.getAuthenticationSession();
+        authSession.removeAuthNote(NATIVE_LOGIN_NONCE);
+        String nativeClientId = getConfig().getNativeClientId();
+        if (nativeClientId == null || !"POST".equals(request.getHttpRequest().getHttpMethod())
+                || !"true".equals(request.getUriInfo().getQueryParameters().getFirst("native"))) {
+            return super.performLogin(request);
+        }
+
+        String nonce = Base64Url.encode(SecretGenerator.getInstance().randomBytes(32));
+        authSession.setAuthNote(NATIVE_LOGIN_NONCE, nonce);
+        var challenge = new AppleNativeLoginChallenge(request.getState().getEncoded(), nonce, request.getRedirectUri() + "/native");
+        return Response.ok(challenge, "application/json").header("Cache-Control", "no-store").build();
+    }
+
+    BrokeredIdentityContext redeemNativeCode(String code, AuthenticationSessionModel authSession, String nonce) throws IOException {
+        String clientId = getConfig().getNativeClientId();
+        if (clientId == null) {
+            return null;
+        }
+
+        AppleIdentityProviderConfig nativeConfig = new AppleIdentityProviderConfig(getConfig());
+        nativeConfig.setConfig(new HashMap<>(getConfig().getConfig()));
+        nativeConfig.setClientId(clientId);
+        try (VaultStringSecret signingKey = session.vault().getStringSecret(getConfig().getClientSecret())) {
+            String secret = generateJWS(signingKey.get().orElse(getConfig().getClientSecret()),
+                    getConfig().getKeyId(), getConfig().getTeamId(), clientId);
+            if (secret == null) {
+                return null;
+            }
+            nativeConfig.setClientSecret(secret);
+        }
+
+        AppleIdentityProvider nativeProvider = new AppleIdentityProvider(session, nativeConfig) {
+            @Override
+            public JsonWebToken validateToken(String encodedToken) {
+                return super.validateToken(encodedToken, false);
+            }
+        };
+
+        BrokeredIdentityContext identity = nativeProvider.sendTokenRequest(code, clientId, null, authSession, null);
+        if (identity == null
+                || !(identity.getContextData().get(VALIDATED_ID_TOKEN) instanceof JsonWebToken token)
+                || !AppleNativeLoginChallenge.matchesNonce(nonce, token)) {
+            return null;
+        }
+
+        identity.setIdp(this);
+        identity.getContextData().put(NATIVE_LOGIN_VERIFIED, Boolean.TRUE);
+        return identity;
+    }
+
+    @Override
+    public void preprocessFederatedIdentity(KeycloakSession session, RealmModel realm, BrokeredIdentityContext context) {
+        // The native code exchange has already verified the nonce from this browser transaction.
+        if (!Boolean.TRUE.equals(context.getContextData().get(NATIVE_LOGIN_VERIFIED))) {
+            super.preprocessFederatedIdentity(session, realm, context);
+        }
     }
 
     @Override
@@ -192,17 +259,17 @@ public class AppleIdentityProvider extends OIDCIdentityProvider implements Socia
     }
 
     public BrokeredIdentityContext sendTokenRequest(String authorizationCode, String clientId, String userDataJson, AuthenticationSessionModel authSession, String redirectUri) throws IOException {
-        SimpleHttp.Response response = AppleRequestRetry.execute(() -> generateTokenRequest(authorizationCode, clientId, redirectUri).asResponse());
+        try (SimpleHttp.Response response = AppleRequestRetry.execute(() -> generateTokenRequest(authorizationCode, clientId, redirectUri).asResponse())) {
+            if (response.getStatus() > 299) {
+                logger.warnf("Apple token request failed with HTTP %d", response.getStatus());
+                return null;
+            }
 
-        if (response.getStatus() > 299) {
-            logger.warn("Error response from apple: status=" + response.getStatus() + ", body=" + response.asString() + " Please consult the docs at https://github.com/klausbetz/apple-identity-provider-keycloak for troubleshooting");
-            return null;
+            BrokeredIdentityContext federatedIdentity = getFederatedIdentity(userDataJson, response.asString());
+            federatedIdentity.setIdp(AppleIdentityProvider.this);
+            federatedIdentity.setAuthenticationSession(authSession);
+            return federatedIdentity;
         }
-
-        BrokeredIdentityContext federatedIdentity = getFederatedIdentity(userDataJson, response.asString());
-        federatedIdentity.setIdp(AppleIdentityProvider.this);
-        federatedIdentity.setAuthenticationSession(authSession);
-        return federatedIdentity;
     }
 
     public BrokeredIdentityContext getFederatedIdentity(String userData, String response) throws JsonProcessingException {
@@ -224,13 +291,17 @@ public class AppleIdentityProvider extends OIDCIdentityProvider implements Socia
     }
 
     public SimpleHttp generateTokenRequest(String authorizationCode, String clientId, String redirectUri) {
-        VaultStringSecret clientSecret = session.vault().getStringSecret(getConfig().getClientSecret());
-        return SimpleHttp.doPost(getConfig().getTokenUrl(), session)
-                         .param(OAUTH2_PARAMETER_CODE, authorizationCode)
-                         .param(OAUTH2_PARAMETER_REDIRECT_URI, redirectUri)
-                         .param(OAUTH2_PARAMETER_GRANT_TYPE, OAUTH2_GRANT_TYPE_AUTHORIZATION_CODE)
-                         .param(OAUTH2_PARAMETER_CLIENT_ID, clientId)
-                         .param(OAUTH2_PARAMETER_CLIENT_SECRET, clientSecret.get().orElse(getConfig().getClientSecret()));
+        try (VaultStringSecret clientSecret = session.vault().getStringSecret(getConfig().getClientSecret())) {
+            SimpleHttp request = SimpleHttp.doPost(getConfig().getTokenUrl(), session)
+                    .param(OAUTH2_PARAMETER_CODE, authorizationCode)
+                    .param(OAUTH2_PARAMETER_GRANT_TYPE, OAUTH2_GRANT_TYPE_AUTHORIZATION_CODE)
+                    .param(OAUTH2_PARAMETER_CLIENT_ID, clientId)
+                    .param(OAUTH2_PARAMETER_CLIENT_SECRET, clientSecret.get().orElse(getConfig().getClientSecret()));
+            if (redirectUri != null) {
+                request.param(OAUTH2_PARAMETER_REDIRECT_URI, redirectUri);
+            }
+            return request;
+        }
     }
 
     private String generateJWS(String p8Content, String keyId, String teamId, String clientId) {
